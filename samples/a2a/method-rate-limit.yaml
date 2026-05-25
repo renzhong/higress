@@ -1,0 +1,39 @@
+# A2A method 维度限流（A2.4）
+#
+# 利用 cluster-key-rate-limit 插件的 limit_by_per_header 能力，把限流维度切
+# 到 a2a-router / jsonrpc-converter 注入的 x-envoy-a2a-method 上。
+#
+# 这份示例：
+#   - tasks/cancel  限 5 qps 防止误用清空任务
+#   - message/send  限 50 qps 兜底
+#   - 其他 method 不限流（不在 limit_keys 里默认放行）
+#
+# 注意 limit_keys 用 regexp: 开头才会按正则匹配；这里全是精确匹配，写死 method 名即可。
+apiVersion: extensions.higress.io/v1alpha1
+kind: WasmPlugin
+metadata:
+  name: a2a-method-rate-limit
+  namespace: higress-system
+spec:
+  url: oci://higress-registry.cn-hangzhou.cr.aliyuncs.com/plugins/cluster-key-rate-limit
+  phase: AUTHN
+  priority: 20
+  matchRules:
+    - ingress:
+        - a2a-demo-route          # 换成实际 route name
+      config:
+        rule_name: a2a-method-rl
+        rule_items:
+          - limit_by_per_header: x-envoy-a2a-method
+            limit_keys:
+              - key: tasks/cancel
+                query_per_second: 5
+              - key: message/send
+                query_per_second: 50
+        show_limit_quota_header: true
+        rejected_code: 429
+        rejected_msg: "rate limit exceeded for this A2A method"
+        redis:
+          service_name: redis.dns
+          service_port: 6379
+          timeout: 1000

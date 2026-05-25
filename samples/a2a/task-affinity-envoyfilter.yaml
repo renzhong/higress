@@ -1,0 +1,54 @@
+# A2A 任务亲和性 LB（A2.3）
+#
+# 同一 taskId 的所有调用（GetTask / CancelTask / SubscribeToTask /
+# SendStreamingMessage 重连）粘连到同一上游实例。用 envoy 的 RING_HASH LB
+# + 基于 header 的 hash policy 实现，header 由 jsonrpc-converter（JSON-RPC
+# 绑定）或 a2a-router（REST 绑定）注入。
+#
+# 替换说明：
+#   - outbound|9200||demo-a2a.dns                  把 demo-a2a 换成实际 service-source name；
+#                                                  9200 换成实际端口；
+#                                                  .dns 后缀按 service-source type 替换为 .k8s / .nacos / .ip
+#   - a2a.local:8080                               把 a2a.local 换成 ingress host；
+#                                                  8080 是 all-in-one 镜像默认 HTTP 监听端口；
+#                                                  HTTPS 部署改成 :8443
+#   - a2a-demo-route                               换成实际 route name
+apiVersion: networking.istio.io/v1alpha3
+kind: EnvoyFilter
+metadata:
+  name: a2a-task-affinity
+  namespace: higress-system
+spec:
+  configPatches:
+    - applyTo: CLUSTER
+      match:
+        context: GATEWAY
+        cluster:
+          name: "outbound|9200||demo-a2a.dns"
+      patch:
+        operation: MERGE
+        value:
+          lb_policy: RING_HASH
+          ring_hash_lb_config:
+            minimum_ring_size: 1024
+    - applyTo: HTTP_ROUTE
+      match:
+        context: GATEWAY
+        routeConfiguration:
+          vhost:
+            name: "a2a.local:8080"
+            route:
+              name: "a2a-demo-route"
+      patch:
+        operation: MERGE
+        value:
+          route:
+            hash_policy:
+              - header:
+                  header_name: x-envoy-a2a-task-id
+                terminal: true   # task-id 存在时不再走后续 fallback
+              - query_parameter:
+                  name: session_id
+              - cookie:
+                  name: HIGRESS_SESSION
+                  ttl: 0s

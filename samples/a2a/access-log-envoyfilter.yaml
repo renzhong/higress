@@ -1,0 +1,38 @@
+# A2A 可观测：把三个 A2A header 加入网关 access log
+#
+# Higress 默认 access log 没有 A2A 字段。我们用 EnvoyFilter MERGE 网关
+# listener 的 HCM access_log，追加几个 %REQ()% 占位符。
+#
+# 字段顺序：
+#   %START_TIME%   %REQ(:METHOD)%   %REQ(:PATH)%   %RESPONSE_CODE%
+#   %REQ(X-ENVOY-A2A-BINDING)%   %REQ(X-ENVOY-A2A-METHOD)%
+#   %REQ(X-ENVOY-A2A-TASK-ID)%   %REQ(X-ENVOY-A2A-CONTEXT-ID)%
+#   %DURATION%
+apiVersion: networking.istio.io/v1alpha3
+kind: EnvoyFilter
+metadata:
+  name: a2a-access-log
+  namespace: higress-system
+spec:
+  configPatches:
+    - applyTo: NETWORK_FILTER
+      match:
+        context: GATEWAY
+        listener:
+          filterChain:
+            filter:
+              name: envoy.filters.network.http_connection_manager
+      patch:
+        operation: MERGE
+        value:
+          typed_config:
+            "@type": type.googleapis.com/envoy.extensions.filters.network.http_connection_manager.v3.HttpConnectionManager
+            access_log:
+              - name: envoy.access_loggers.file
+                typed_config:
+                  "@type": type.googleapis.com/envoy.extensions.access_loggers.file.v3.FileAccessLog
+                  path: /dev/stdout
+                  log_format:
+                    text_format_source:
+                      inline_string: |
+                        [%START_TIME%] "%REQ(:METHOD)% %REQ(:PATH)%" %RESPONSE_CODE% binding=%REQ(X-ENVOY-A2A-BINDING)% method=%REQ(X-ENVOY-A2A-METHOD)% taskId=%REQ(X-ENVOY-A2A-TASK-ID)% contextId=%REQ(X-ENVOY-A2A-CONTEXT-ID)% duration=%DURATION%ms
