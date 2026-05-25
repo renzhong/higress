@@ -7,6 +7,7 @@ import (
 	"github.com/higress-group/proxy-wasm-go-sdk/proxywasm/types"
 	"github.com/higress-group/wasm-go/pkg/test"
 	"github.com/stretchr/testify/require"
+	"github.com/tidwall/gjson"
 )
 
 // TestTruncateString tests the truncateString function
@@ -107,6 +108,126 @@ func TestRemoveJsonRpcHeadersFunction(t *testing.T) {
 		McpToolError,
 	}
 	require.Len(t, headersToRemove, 8)
+}
+
+// TestIsA2AMethod covers the full A2A v1.0 method set.
+func TestIsA2AMethod(t *testing.T) {
+	cases := map[string]bool{
+		A2AMessageSend:                   true,
+		A2AMessageStream:                 true,
+		A2ATasksGet:                      true,
+		A2ATasksList:                     true,
+		A2ATasksCancel:                   true,
+		A2ATasksSubscribe:                true,
+		A2APushNotifConfigSet:            true,
+		A2APushNotifConfigGet:            true,
+		A2APushNotifConfigList:           true,
+		A2APushNotifConfigDelete:         true,
+		MethodToolList:                   false,
+		MethodToolCall:                   false,
+		"":                               false,
+		"someUnknown/method":             false,
+	}
+	for m, want := range cases {
+		require.Equal(t, want, isA2AMethod(m), "isA2AMethod(%q)", m)
+	}
+}
+
+// TestExtractA2AIdentifiers checks every JSON path we accept.
+func TestExtractA2AIdentifiers(t *testing.T) {
+	type want struct {
+		taskId    string
+		contextId string
+	}
+	cases := []struct {
+		name   string
+		body   string
+		expect want
+	}{
+		{
+			name: "message/send camelCase",
+			body: `{"message":{"taskId":"T1","contextId":"C1"}}`,
+			expect: want{taskId: "T1", contextId: "C1"},
+		},
+		{
+			name: "message/send snake_case fallback",
+			body: `{"message":{"task_id":"T2","context_id":"C2"}}`,
+			expect: want{taskId: "T2", contextId: "C2"},
+		},
+		{
+			name:   "tasks/get uses params.id",
+			body:   `{"id":"T3"}`,
+			expect: want{taskId: "T3"},
+		},
+		{
+			name:   "pushNotificationConfig/get uses params.taskId",
+			body:   `{"taskId":"T4","configId":"X"}`,
+			expect: want{taskId: "T4"},
+		},
+		{
+			name:   "pushNotificationConfig/set nested",
+			body:   `{"taskPushNotificationConfig":{"taskId":"T5"}}`,
+			expect: want{taskId: "T5"},
+		},
+		{
+			name: "message takes precedence over outer id",
+			body: `{"id":"OUTER","message":{"taskId":"INNER"}}`,
+			expect: want{taskId: "INNER"},
+		},
+		{
+			name:   "no id present",
+			body:   `{}`,
+			expect: want{},
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			params := gjson.Parse(tc.body)
+			taskId, contextId := extractA2AIdentifiers(params)
+			require.Equal(t, tc.expect.taskId, taskId)
+			require.Equal(t, tc.expect.contextId, contextId)
+		})
+	}
+}
+
+// TestProcessJsonRpcRequest_A2A end-to-end smoke for the A2A path.
+//
+// AllowedMethods intentionally only contains MCP methods to prove that A2A
+// processing is independent of that knob.
+func TestProcessJsonRpcRequest_A2A(t *testing.T) {
+	configBytes, _ := json.Marshal(McpConverterConfig{
+		Stage:           ProcessRequest,
+		MaxHeaderLength: DefaultMaxHeaderLength,
+		AllowedMethods:  []string{MethodToolList, MethodToolCall},
+	})
+
+	host, status := test.NewTestHost(configBytes)
+	defer host.Reset()
+	require.Equal(t, types.OnPluginStartStatusOK, status)
+
+	host.InitHttp()
+	host.CallOnHttpRequestHeaders([][2]string{
+		{":authority", "a2a-server.example.com"},
+		{":method", "POST"},
+		{":path", "/"},
+		{"content-type", "application/json"},
+	})
+	sendMessage := `{
+		"jsonrpc": "2.0",
+		"id": 7,
+		"method": "message/send",
+		"params": {
+			"message": {
+				"taskId": "task-abc",
+				"contextId": "ctx-xyz",
+				"role": "ROLE_USER",
+				"parts": [{"text": "hi"}]
+			}
+		}
+	}`
+	action := host.CallOnHttpRequestBody([]byte(sendMessage))
+	require.Equal(t, types.ActionContinue, action)
+	host.CompleteHttp()
 }
 
 // TestTruncateStringLong tests truncation of very long strings

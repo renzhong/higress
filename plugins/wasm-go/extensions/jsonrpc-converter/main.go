@@ -28,10 +28,90 @@ const (
 	McpToolResponse  = "x-envoy-mcp-tool-response"
 	McpToolError     = "x-envoy-mcp-tool-error"
 
+	// A2A (Agent-to-Agent) protocol v1.0 headers — injected when the JSON-RPC
+	// method belongs to the A2A method set. Downstream EnvoyFilter / wasm
+	// plugins can then route, rate-limit or audit on these without re-parsing
+	// the body. See plugins/wasm-go/extensions/a2a-router for the higher-level
+	// usage of these headers.
+	A2AMethodHeader    = "x-envoy-a2a-method"
+	A2ATaskIdHeader    = "x-envoy-a2a-task-id"
+	A2AContextIdHeader = "x-envoy-a2a-context-id"
+
 	DefaultMaxHeaderLength = 4000         // default max length for truncation
 	MethodToolList         = "tools/list" // default method for tool list
 	MethodToolCall         = "tools/call" // default method for tool call
+
+	// A2A v1.0 JSON-RPC methods. These are processed in parallel with the MCP
+	// methods above — the A2A path does not consult AllowedMethods, so MCP
+	// users see no behaviour change.
+	A2AMessageSend         = "message/send"
+	A2AMessageStream       = "message/stream"
+	A2ATasksGet            = "tasks/get"
+	A2ATasksList           = "tasks/list" // new in A2A v1.0
+	A2ATasksCancel         = "tasks/cancel"
+	A2ATasksSubscribe      = "tasks/subscribe"
+	A2APushNotifConfigSet    = "tasks/pushNotificationConfig/set"
+	A2APushNotifConfigGet    = "tasks/pushNotificationConfig/get"
+	A2APushNotifConfigList   = "tasks/pushNotificationConfig/list"
+	A2APushNotifConfigDelete = "tasks/pushNotificationConfig/delete"
 )
+
+// a2aMethodSet is consulted on every JSON-RPC request to decide whether to
+// emit the x-envoy-a2a-* headers. Kept as a map for O(1) lookup.
+var a2aMethodSet = map[string]struct{}{
+	A2AMessageSend:           {},
+	A2AMessageStream:         {},
+	A2ATasksGet:              {},
+	A2ATasksList:             {},
+	A2ATasksCancel:           {},
+	A2ATasksSubscribe:        {},
+	A2APushNotifConfigSet:    {},
+	A2APushNotifConfigGet:    {},
+	A2APushNotifConfigList:   {},
+	A2APushNotifConfigDelete: {},
+}
+
+func isA2AMethod(method string) bool {
+	_, ok := a2aMethodSet[method]
+	return ok
+}
+
+// firstNonEmpty returns the first non-empty argument.
+func firstNonEmpty(vs ...string) string {
+	for _, v := range vs {
+		if v != "" {
+			return v
+		}
+	}
+	return ""
+}
+
+// extractA2AIdentifiers pulls taskId / contextId out of the JSON-RPC params
+// for an A2A method. Field locations differ by method family:
+//
+//   - message/send, message/stream:      params.message.taskId | contextId
+//   - tasks/get, tasks/cancel,
+//     tasks/subscribe, tasks/list:      params.id  (a Task id)
+//   - tasks/pushNotificationConfig/*:    params.taskId  or
+//                                        params.taskPushNotificationConfig.taskId
+//
+// Both camelCase (a2a-sdk emits) and snake_case (older bindings) are tried.
+func extractA2AIdentifiers(params gjson.Result) (taskId, contextId string) {
+	if msg := params.Get("message"); msg.Exists() {
+		taskId = firstNonEmpty(msg.Get("taskId").String(), msg.Get("task_id").String())
+		contextId = firstNonEmpty(msg.Get("contextId").String(), msg.Get("context_id").String())
+	}
+	if taskId == "" {
+		taskId = firstNonEmpty(
+			params.Get("id").String(),
+			params.Get("taskId").String(),
+			params.Get("task_id").String(),
+			params.Get("taskPushNotificationConfig.taskId").String(),
+			params.Get("taskPushNotificationConfig.task_id").String(),
+		)
+	}
+	return
+}
 
 type ProcessStage string
 
@@ -105,6 +185,9 @@ func removeJsonRpcHeaders(isRequest bool) {
 		McpToolArguments,
 		McpToolResponse,
 		McpToolError,
+		A2AMethodHeader,
+		A2ATaskIdHeader,
+		A2AContextIdHeader,
 	}
 	for _, header := range headersToRemove {
 		var err error
@@ -169,6 +252,22 @@ func processJsonRpcRequest(context wrapper.HttpContext, config any, id utils.Jso
 	if isPreResponseStage(config) {
 		// pre-response removes request headers, which are added by pre-request
 		removeJsonRpcHeaders(true)
+		return types.ActionContinue
+	}
+
+	// A2A protocol path runs in parallel with the MCP path. It is not gated
+	// by AllowedMethods so existing MCP users see no change to their setup.
+	if isA2AMethod(method) {
+		insertJsonRpcHeaders(true, config, JsonRpcId, id.StringValue)
+		insertJsonRpcHeaders(true, config, JsonRpcMethod, method)
+		insertJsonRpcHeaders(true, config, A2AMethodHeader, method)
+		taskId, contextId := extractA2AIdentifiers(params)
+		insertJsonRpcHeaders(true, config, A2ATaskIdHeader, taskId)
+		insertJsonRpcHeaders(true, config, A2AContextIdHeader, contextId)
+		// Also surface params so downstream rate-limit / audit hooks can use
+		// them without re-parsing the body — same behaviour as MCP non-call
+		// methods.
+		insertJsonRpcHeaders(true, config, JsonRpcParams, params.Raw)
 		return types.ActionContinue
 	}
 
